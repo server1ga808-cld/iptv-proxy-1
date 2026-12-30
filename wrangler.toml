@@ -1,0 +1,20 @@
+name = "iptv-proxy-1"
+main = "src/index.ts"
+compatibility_date = "2024-05-01"
+
+# Optional: add KV namespace for allowlist cache if desired
+# [[kv_namespaces]]
+# binding = "ALLOWLIST_KV"
+# id = "<your-kv-id>"
+
+[vars]
+# Upstream timeout (ms)
+UPSTREAM_TIMEOUT_MS = "15000"
+# Max redirect hops
+MAX_REDIRECTS = "5"
+# Cache TTLs (seconds)
+CACHE_TTL_MANIFEST = "30"
+CACHE_TTL_SEGMENT = "3600"
+# Max response size in bytes
+MAX_MANIFEST_SIZE = "2097152"
+MAX_SEGMENT_SIZE = "52428800"
