@@ -20,6 +20,7 @@ import {
   hasClearKeyDataUri,
   countHlsSegments,
 } from './m3u8-rewrite';
+import { connect } from 'cloudflare:sockets';
 
 // ─────────────────────────────────────────────────────────────────────────
 // Env
@@ -41,6 +42,7 @@ const DEFAULT_TTL_SEGMENT = 3600;
 const DEFAULT_MAX_MANIFEST_SIZE = 2 * 1024 * 1024;  // 2 MB
 const MAX_U_PARAM_LEN = 8192;
 const SNIFF_BYTES = 1024;
+const MAX_HEADER_BYTES = 65536;
 
 // ─────────────────────────────────────────────────────────────────────────
 // Entry point
@@ -51,7 +53,6 @@ export async function handleProxy(
   env: Env,
   ctx: ExecutionContext
 ): Promise<Response> {
-  // Only GET / HEAD are proxied. OPTIONS is handled in index.ts.
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return errorResponse(405, 'Method not allowed');
   }
@@ -60,7 +61,6 @@ export async function handleProxy(
   const uParam = reqUrl.searchParams.get('u');
   const hParam = reqUrl.searchParams.get('h') || '';
 
-  // ── Parse + validate `u` ──
   if (!uParam) return errorResponse(400, 'Missing "u" parameter');
   if (uParam.length > MAX_U_PARAM_LEN) return errorResponse(414, 'URL too long');
 
@@ -75,43 +75,40 @@ export async function handleProxy(
     return errorResponse(400, 'Only http(s) URLs allowed');
   }
 
-  // ── Allowlist check ──
   const strictAllowlist = env.STRICT_ALLOWLIST === 'true';
   if (!(await isUrlAllowed(targetUrl, { strict: strictAllowlist }))) {
     return errorResponse(403, 'Host not allowed');
   }
 
-  // ── Edge cache lookup (segments only; skipped for Range / hParam / HEAD) ──
   const cached = await tryCacheLookup(targetUrl, request, hParam);
   if (cached) return cached;
 
-  // ── Build upstream headers ──
   const clientHeaders = parseHeaderParam(hParam);
   const upstreamHeaders = buildUpstreamHeaders(clientHeaders, targetUrl);
 
   const rangeHeader = request.headers.get('Range');
   if (rangeHeader) upstreamHeaders.set('Range', rangeHeader);
 
-  // ── Fetch upstream (redirects followed manually with per-hop allowlist) ──
   const timeoutMs = parseEnvInt(env.UPSTREAM_TIMEOUT_MS, DEFAULT_TIMEOUT_MS);
   const maxRedirects = parseEnvInt(env.MAX_REDIRECTS, DEFAULT_MAX_REDIRECTS);
 
   let fetchResult: Response;
+  let finalUrl: string;
   try {
-    fetchResult = await fetchWithRedirects(targetUrl, upstreamHeaders, request.method, {
+    const result = await fetchWithRedirects(targetUrl, upstreamHeaders, request.method, {
       timeoutMs,
       maxRedirects,
       strictAllowlist,
     });
+    fetchResult = result.response;
+    finalUrl = result.finalUrl;
   } catch (err) {
     log('proxy.fetch_error', { err: String(err), url: targetUrl.slice(0, 200) });
     return errorResponse(502, 'Upstream fetch failed');
   }
 
-  const finalUrl = fetchResult.url || targetUrl;
   const contentType = fetchResult.headers.get('content-type');
 
-  // ── HEAD ──
   if (request.method === 'HEAD') {
     return new Response(null, {
       status: fetchResult.status,
@@ -120,12 +117,10 @@ export async function handleProxy(
     });
   }
 
-  // ── Range requests: stream through (no manifest rewrite, no cache) ──
   if (rangeHeader) {
     return streamResponse(fetchResult, fetchResult.body, request, env, ctx, targetUrl, false);
   }
 
-  // ── Fast-path manifest hint from URL + Content-Type ──
   const likelyHls = looksLikeM3U8(finalUrl, contentType);
   const likelyDash = looksLikeMPD(finalUrl, contentType);
 
@@ -140,7 +135,6 @@ export async function handleProxy(
     );
   }
 
-  // ── Ambiguous — sniff first bytes to decide manifest vs binary ──
   return sniffAndProcess(
     fetchResult,
     request,
@@ -180,7 +174,6 @@ async function processManifest(
     return errorResponse(502, 'Manifest read failed');
   }
 
-  // Re-verify kind from actual body (URL may have lied)
   const detectedKind =
     detectManifestKind(body, fetchResult.headers.get('content-type'), finalUrl) || kind;
 
@@ -240,9 +233,7 @@ async function sniffAndProcess(
   try {
     const first = await reader.read();
     if (first.done || !first.value) {
-      try {
-        await reader.cancel();
-      } catch {}
+      try { await reader.cancel(); } catch {}
       return new Response(null, {
         status: fetchResult.status,
         headers: buildResponseHeaders(fetchResult.headers),
@@ -271,9 +262,7 @@ async function sniffAndProcess(
         if (value) {
           fullText += decoder.decode(value, { stream: true });
           if (fullText.length > maxSize) {
-            try {
-              await reader.cancel();
-            } catch {}
+            try { await reader.cancel(); } catch {}
             return errorResponse(413, 'Manifest too large');
           }
         }
@@ -314,7 +303,6 @@ async function sniffAndProcess(
     });
   }
 
-  // Not a manifest — re-prepend first chunk and stream through
   const prepended = buildPrependedStream(firstChunk, reader);
   return streamResponse(
     fetchResult,
@@ -432,35 +420,54 @@ async function tryCacheLookup(
 }
 
 function makeCacheKey(targetUrl: string): string {
-  // Use a synthetic origin so the cache key is always a valid URL.
   return `https://cache.iptv-proxy/${base64UrlEncode(targetUrl)}`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────
 // Redirect-following fetch
+//
+// Uses cloudflare:sockets for non-standard ports (fetch() ignores them).
 // ─────────────────────────────────────────────────────────────────────────
+
+interface RedirectFetchResult {
+  response: Response;
+  finalUrl: string;
+}
 
 async function fetchWithRedirects(
   initialUrl: string,
   initialHeaders: Headers,
   method: string,
   opts: { timeoutMs: number; maxRedirects: number; strictAllowlist: boolean }
-): Promise<Response> {
+): Promise<RedirectFetchResult> {
   let currentUrl = initialUrl;
   let currentHeaders = new Headers(initialHeaders);
   let currentOrigin = safeOrigin(currentUrl);
 
   for (let hop = 0; hop <= opts.maxRedirects; hop++) {
-    const resp = await fetchWithTimeout(currentUrl, {
-      method,
-      headers: currentHeaders,
-      redirect: 'manual',
-      timeoutMs: opts.timeoutMs,
-    });
+    const parsedUrl = new URL(currentUrl);
+    const needsSocket = shouldUseSocket(parsedUrl);
+
+    let resp: Response;
+    if (needsSocket) {
+      log('proxy.socket_fetch', {
+        host: parsedUrl.hostname,
+        port: parsedUrl.port,
+        protocol: parsedUrl.protocol.replace(':', ''),
+      });
+      resp = await fetchViaSocket(currentUrl, currentHeaders, method, opts.timeoutMs);
+    } else {
+      resp = await fetchWithTimeout(currentUrl, {
+        method,
+        headers: currentHeaders,
+        redirect: 'manual',
+        timeoutMs: opts.timeoutMs,
+      });
+    }
 
     if (resp.status >= 300 && resp.status < 400) {
       const loc = resp.headers.get('Location');
-      if (!loc) return resp;
+      if (!loc) return { response: resp, finalUrl: currentUrl };
 
       const nextUrl = resolveUrl(loc, currentUrl);
       const nextOrigin = safeOrigin(nextUrl);
@@ -473,7 +480,6 @@ async function fetchWithRedirects(
         throw new Error('Redirect target not allowed');
       }
 
-      // Strip credentials when crossing origins
       if (nextOrigin !== currentOrigin) {
         const next = new Headers(currentHeaders);
         next.delete('Cookie');
@@ -491,10 +497,362 @@ async function fetchWithRedirects(
       continue;
     }
 
-    return resp;
+    return { response: resp, finalUrl: currentUrl };
   }
 
   throw new Error('Too many redirects');
+}
+
+function shouldUseSocket(url: URL): boolean {
+  const port = url.port;
+  if (!port) return false;
+  if (port === '80' || port === '443') return false;
+  return true;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Socket-based fetch (cloudflare:sockets)
+//
+// Cloudflare Workers' fetch() ignores non-standard ports. We bypass that by
+// opening a raw TCP socket and speaking HTTP/1.1 manually.
+// ─────────────────────────────────────────────────────────────────────────
+
+async function fetchViaSocket(
+  url: string,
+  headers: Headers,
+  method: string,
+  timeoutMs: number
+): Promise<Response> {
+  const parsed = new URL(url);
+  const isHttps = parsed.protocol === 'https:';
+  const port = parsed.port ? parseInt(parsed.port, 10) : (isHttps ? 443 : 80);
+  const hostname = parsed.hostname;
+  const path = parsed.pathname + parsed.search;
+  const hostHeader = parsed.port ? `${hostname}:${parsed.port}` : hostname;
+
+  // Build raw HTTP request
+  let rawRequest = `${method} ${path} HTTP/1.1\r\n`;
+  rawRequest += `Host: ${hostHeader}\r\n`;
+  rawRequest += `Connection: close\r\n`;
+  rawRequest += `Accept-Encoding: identity\r\n`;
+
+  headers.forEach((value, name) => {
+    const lower = name.toLowerCase();
+    if (lower === 'host' || lower === 'connection' || lower === 'accept-encoding') return;
+    if (!value) return;
+    rawRequest += `${name}: ${value}\r\n`;
+  });
+  rawRequest += '\r\n';
+
+  // Connect
+  const socket = connect(
+    { hostname, port },
+    { secureTransport: isHttps ? 'on' : 'off', allowHalfOpen: false }
+  );
+
+  let timedOut = false;
+  const timeoutHandle = setTimeout(() => {
+    timedOut = true;
+    try { socket.close().catch(() => {}); } catch {}
+  }, timeoutMs);
+
+  try {
+    await socket.opened;
+    if (timedOut) throw new Error('Socket connection timeout');
+
+    // Send request
+    const writer = socket.writable.getWriter();
+    await writer.write(new TextEncoder().encode(rawRequest));
+    await writer.close();
+
+    // Read response headers
+    const reader = socket.readable.getReader();
+    const headerResult = await readHttpHeaders(reader, MAX_HEADER_BYTES);
+    if (!headerResult) throw new Error('Empty response from upstream');
+
+    // Headers received — clear timeout (body streams without timeout)
+    clearTimeout(timeoutHandle);
+
+    const parsedResp = parseResponseHeaders(headerResult.headerText);
+    const noBody =
+      method === 'HEAD' ||
+      parsedResp.status === 204 ||
+      parsedResp.status === 304;
+
+    if (noBody) {
+      try { await reader.cancel(); } catch {}
+      try { await socket.close().catch(() => {}); } catch {}
+      return new Response(null, {
+        status: parsedResp.status,
+        statusText: parsedResp.statusText,
+        headers: parsedResp.headers,
+      });
+    }
+
+    const transferEncoding = (parsedResp.headers.get('transfer-encoding') || '').toLowerCase();
+    const isChunked = transferEncoding.includes('chunked');
+
+    const bodyStream = isChunked
+      ? createChunkedBodyStream(headerResult.remainingBody, reader, socket)
+      : createDirectBodyStream(headerResult.remainingBody, reader, socket);
+
+    return new Response(bodyStream, {
+      status: parsedResp.status,
+      statusText: parsedResp.statusText,
+      headers: parsedResp.headers,
+    });
+  } catch (err) {
+    clearTimeout(timeoutHandle);
+    try { await socket.close().catch(() => {}); } catch {}
+    throw err;
+  }
+}
+
+interface HeaderReadResult {
+  headerText: string;
+  remainingBody: Uint8Array;
+}
+
+async function readHttpHeaders(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  maxHeaderBytes: number
+): Promise<HeaderReadResult | null> {
+  let buffer = new Uint8Array(0);
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      if (buffer.length === 0) return null;
+      throw new Error('Incomplete response headers');
+    }
+    if (value) {
+      const merged = new Uint8Array(buffer.length + value.length);
+      merged.set(buffer);
+      merged.set(value, buffer.length);
+      buffer = merged;
+    }
+
+    const idx = findHeaderEnd(buffer);
+    if (idx >= 0) {
+      const headerBytes = buffer.slice(0, idx);
+      const bodyBytes = buffer.slice(idx + 4);
+      const headerText = new TextDecoder().decode(headerBytes);
+      return { headerText, remainingBody: bodyBytes };
+    }
+
+    if (buffer.length > maxHeaderBytes) {
+      throw new Error('Response headers too large');
+    }
+  }
+}
+
+function findHeaderEnd(buf: Uint8Array): number {
+  for (let i = 0; i < buf.length - 3; i++) {
+    if (buf[i] === 0x0D && buf[i + 1] === 0x0A && buf[i + 2] === 0x0D && buf[i + 3] === 0x0A) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function findCRLF(buf: Uint8Array): number {
+  for (let i = 0; i < buf.length - 1; i++) {
+    if (buf[i] === 0x0D && buf[i + 1] === 0x0A) return i;
+  }
+  return -1;
+}
+
+interface ParsedHeaders {
+  status: number;
+  statusText: string;
+  headers: Headers;
+}
+
+function parseResponseHeaders(headerText: string): ParsedHeaders {
+  const lines = headerText.split('\r\n');
+  if (lines.length === 0) throw new Error('Empty response');
+
+  const statusLine = lines[0];
+  const match = statusLine.match(/^HTTP\/\d+\.\d+\s+(\d+)\s*(.*)$/);
+  if (!match) throw new Error(`Invalid status line: ${statusLine.slice(0, 100)}`);
+
+  const status = parseInt(match[1], 10);
+  const statusText = match[2] || '';
+
+  const headers = new Headers();
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) continue;
+    const colonIdx = line.indexOf(':');
+    if (colonIdx < 0) continue;
+    const name = line.slice(0, colonIdx).trim();
+    const value = line.slice(colonIdx + 1).trim();
+    if (!name) continue;
+    try {
+      headers.append(name, value);
+    } catch {
+      // ignore invalid header
+    }
+  }
+
+  return { status, statusText, headers };
+}
+
+function createDirectBodyStream(
+  initialBody: Uint8Array,
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  socket: Socket
+): ReadableStream<Uint8Array> {
+  let initialized = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (!initialized) {
+        initialized = true;
+        if (initialBody.length > 0) {
+          controller.enqueue(initialBody);
+          return;
+        }
+      }
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          try { await socket.close().catch(() => {}); } catch {}
+        } else if (value) {
+          controller.enqueue(value);
+        }
+      } catch (err) {
+        controller.error(err);
+        try { await socket.close().catch(() => {}); } catch {}
+      }
+    },
+    cancel() {
+      try { reader.cancel().catch(() => {}); } catch {}
+      try { socket.close().catch(() => {}); } catch {}
+    },
+  });
+}
+
+function createChunkedBodyStream(
+  initialBody: Uint8Array,
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  socket: Socket
+): ReadableStream<Uint8Array> {
+  let buffer = initialBody;
+  let state: 'size' | 'data' | 'crlf' | 'trailer' | 'done' = 'size';
+  let remainingChunkBytes = 0;
+  let readerDone = false;
+
+  function processBuffer(pending: Uint8Array[]): void {
+    while (true) {
+      if (state === 'size') {
+        const idx = findCRLF(buffer);
+        if (idx < 0) return;
+        const sizeLine = new TextDecoder().decode(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 2);
+
+        const sizeStr = sizeLine.split(';')[0].trim();
+        const size = parseInt(sizeStr, 16);
+        if (isNaN(size)) {
+          state = 'done';
+          return;
+        }
+        if (size === 0) {
+          state = 'trailer';
+        } else {
+          remainingChunkBytes = size;
+          state = 'data';
+        }
+      } else if (state === 'data') {
+        if (buffer.length === 0) return;
+        const toTake = Math.min(remainingChunkBytes, buffer.length);
+        pending.push(buffer.slice(0, toTake));
+        buffer = buffer.slice(toTake);
+        remainingChunkBytes -= toTake;
+        if (remainingChunkBytes === 0) {
+          state = 'crlf';
+        }
+      } else if (state === 'crlf') {
+        if (buffer.length < 2) return;
+        if (buffer[0] !== 0x0D || buffer[1] !== 0x0A) {
+          state = 'done';
+          return;
+        }
+        buffer = buffer.slice(2);
+        state = 'size';
+      } else if (state === 'trailer') {
+        const idx = findCRLF(buffer);
+        if (idx < 0) return;
+        const line = new TextDecoder().decode(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 2);
+        if (line === '') {
+          state = 'done';
+          return;
+        }
+      } else {
+        return;
+      }
+    }
+  }
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const pending: Uint8Array[] = [];
+      processBuffer(pending);
+
+      while (pending.length > 0) {
+        controller.enqueue(pending.shift()!);
+      }
+
+      if (state === 'done') {
+        controller.close();
+        try { await socket.close().catch(() => {}); } catch {}
+        return;
+      }
+
+      if (readerDone) {
+        controller.close();
+        try { await socket.close().catch(() => {}); } catch {}
+        return;
+      }
+
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          readerDone = true;
+          processBuffer(pending);
+          while (pending.length > 0) {
+            controller.enqueue(pending.shift()!);
+          }
+          controller.close();
+          try { await socket.close().catch(() => {}); } catch {}
+          return;
+        }
+        if (value) {
+          const merged = new Uint8Array(buffer.length + value.length);
+          merged.set(buffer);
+          merged.set(value, buffer.length);
+          buffer = merged;
+
+          processBuffer(pending);
+          while (pending.length > 0) {
+            controller.enqueue(pending.shift()!);
+          }
+          if (state === 'done') {
+            controller.close();
+            try { await socket.close().catch(() => {}); } catch {}
+          }
+        }
+      } catch (err) {
+        controller.error(err);
+        try { await socket.close().catch(() => {}); } catch {}
+      }
+    },
+    cancel() {
+      try { reader.cancel().catch(() => {}); } catch {}
+      try { socket.close().catch(() => {}); } catch {}
+    },
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────
