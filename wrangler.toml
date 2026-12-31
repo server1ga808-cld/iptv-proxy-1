@@ -1,6 +1,10 @@
 name = "iptv-proxy-1"
 main = "src/index.ts"
-compatibility_date = "2024-05-01"
+
+# compatibility_date 2024-09-02 বা তার পরে হলে allow_custom_ports ডিফল্টভাবে সক্রিয় থাকে
+# স্পষ্টভাবে flag দেওয়া হলো যাতে নিশ্চিতভাবে কাজ করে
+compatibility_date = "2024-09-23"
+compatibility_flags = ["allow_custom_ports"]
 
 # Optional: add KV namespace for allowlist cache if desired
 # [[kv_namespaces]]
