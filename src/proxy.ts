@@ -515,6 +515,15 @@ function shouldUseSocket(url: URL): boolean {
 //
 // Cloudflare Workers' fetch() ignores non-standard ports. We bypass that by
 // opening a raw TCP socket and speaking HTTP/1.1 manually.
+//
+// ⚠️ CRITICAL: allowHalfOpen MUST be true. With the default (false), closing
+// the writable stream tears down the whole socket, so we never get to read
+// the response — which shows up as "Empty response from upstream".
+//
+// Also: we do NOT close the writable stream after sending the request. HTTP
+// servers respond as soon as the request headers are complete; sending a FIN
+// is unnecessary and some IPTV relays treat it as an abort. We keep the
+// connection open, read the response, then close the socket explicitly.
 // ─────────────────────────────────────────────────────────────────────────
 
 async function fetchViaSocket(
@@ -544,10 +553,11 @@ async function fetchViaSocket(
   });
   rawRequest += '\r\n';
 
-  // Connect
+  // Connect — allowHalfOpen: true keeps the readable side open when the
+  // writable side is closed/released.
   const socket = connect(
     { hostname, port },
-    { secureTransport: isHttps ? 'on' : 'off', allowHalfOpen: false }
+    { secureTransport: isHttps ? 'on' : 'off', allowHalfOpen: true }
   );
 
   let timedOut = false;
@@ -560,10 +570,12 @@ async function fetchViaSocket(
     await socket.opened;
     if (timedOut) throw new Error('Socket connection timeout');
 
-    // Send request
+    // Send request — keep the writable side OPEN (no writer.close()).
+    // Releasing the lock lets us close the socket later without it being
+    // stuck locked.
     const writer = socket.writable.getWriter();
     await writer.write(new TextEncoder().encode(rawRequest));
-    await writer.close();
+    writer.releaseLock();
 
     // Read response headers
     const reader = socket.readable.getReader();
@@ -592,9 +604,17 @@ async function fetchViaSocket(
     const transferEncoding = (parsedResp.headers.get('transfer-encoding') || '').toLowerCase();
     const isChunked = transferEncoding.includes('chunked');
 
+    // Parse Content-Length for robust body termination
+    const clHeader = parsedResp.headers.get('content-length');
+    let contentLength = -1;
+    if (clHeader !== null) {
+      const n = parseInt(clHeader, 10);
+      if (Number.isFinite(n) && n >= 0) contentLength = n;
+    }
+
     const bodyStream = isChunked
       ? createChunkedBodyStream(headerResult.remainingBody, reader, socket)
-      : createDirectBodyStream(headerResult.remainingBody, reader, socket);
+      : createDirectBodyStream(headerResult.remainingBody, reader, socket, contentLength);
 
     return new Response(bodyStream, {
       status: parsedResp.status,
@@ -701,32 +721,73 @@ function parseResponseHeaders(headerText: string): ParsedHeaders {
 function createDirectBodyStream(
   initialBody: Uint8Array,
   reader: ReadableStreamDefaultReader<Uint8Array>,
-  socket: Socket
+  socket: Socket,
+  contentLength: number
 ): ReadableStream<Uint8Array> {
-  let initialized = false;
+  let remaining = contentLength;  // -1 = unknown (rely on EOF)
+  let first = true;
+  let finished = false;
+
+  function finish(controller: ReadableStreamDefaultController<Uint8Array>) {
+    if (finished) return;
+    finished = true;
+    controller.close();
+    try { socket.close().catch(() => {}); } catch {}
+  }
+
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      if (!initialized) {
-        initialized = true;
+      if (finished) return;
+
+      if (first) {
+        first = false;
         if (initialBody.length > 0) {
-          controller.enqueue(initialBody);
+          if (remaining >= 0) {
+            const take = Math.min(remaining, initialBody.length);
+            const chunk = initialBody.slice(0, take);
+            remaining -= take;
+            controller.enqueue(chunk);
+            if (remaining === 0) finish(controller);
+            return;
+          } else {
+            controller.enqueue(initialBody);
+            return;
+          }
+        }
+        if (remaining === 0) {
+          finish(controller);
           return;
         }
       }
+
       try {
         const { done, value } = await reader.read();
         if (done) {
-          controller.close();
-          try { await socket.close().catch(() => {}); } catch {}
-        } else if (value) {
-          controller.enqueue(value);
+          finish(controller);
+          return;
+        }
+        if (value) {
+          if (remaining >= 0) {
+            if (value.length >= remaining) {
+              controller.enqueue(value.slice(0, remaining));
+              remaining = 0;
+              finish(controller);
+            } else {
+              remaining -= value.length;
+              controller.enqueue(value);
+            }
+          } else {
+            controller.enqueue(value);
+          }
         }
       } catch (err) {
+        finished = true;
         controller.error(err);
-        try { await socket.close().catch(() => {}); } catch {}
+        try { socket.close().catch(() => {}); } catch {}
       }
     },
     cancel() {
+      finished = true;
       try { reader.cancel().catch(() => {}); } catch {}
       try { socket.close().catch(() => {}); } catch {}
     },
